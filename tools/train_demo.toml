@@ -1,0 +1,50 @@
+# 26M byte-level browser demo: 3 GQA blocks, d=768, ternary QAT from step zero.
+# This is the recipe of the checkpoint shipped in model/demo26m.bin (9,000 steps).
+# Data paths point at the training host; supply your own byte streams in the
+# same uint16 format (raw bytes, 257-row vocab).
+
+[model]
+layers = 3
+d_model = 768
+n_heads = 12
+n_kv_heads = 4
+head_dim = 64
+d_ffn = 3072
+vocab = 257
+seq_len = 256
+attn_pattern = ["gqa", "gqa", "gqa"]
+c_lat = 768
+weight_qat = "ternary_native"
+factor_bits = 2
+ffn_tsct_rank = 0
+embed_rank = 0
+ffn_act = "swiglu"
+rope = true
+loop_passes = 1
+activation_store = "bf16"
+lowbit_mode = "off"
+
+[data]
+train = "/tmp/opencode/site/corpus_train.bin"
+heldout = "/tmp/opencode/site/corpus_heldout.bin"
+tokenizer = "/home/sehaxe/dormouse2/app/data-prep-2h/tokenizer32k.json"
+dtype = "uint16"
+
+[train]
+tokens = 300_000_000
+batch = 2
+lr = 6e-4
+warmup = 0.02
+schedule = "wsd"
+seed = 7
+out = "/tmp/opencode/site/run"
+eval_batches = 4
+eval_every = 1000
+ckpt_every = 500
+grad_clip = 1.0
+bytes_per_token = 1.0
+grad_checkpoint = true
+cuda_graph = false
+optimizer = "adamw"
+pack_docs = 4
+max_file_mb = 10

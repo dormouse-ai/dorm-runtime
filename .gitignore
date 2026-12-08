@@ -1,0 +1,4 @@
+dorm
+*.o
+*.pt
+__pycache__/
