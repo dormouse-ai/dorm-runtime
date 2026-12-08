@@ -1,5 +1,5 @@
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -Wpedantic
+CXXFLAGS ?= -O3 -funroll-loops -std=c++17 -Wall -Wextra -Wpedantic
 LDFLAGS ?=
 
 # -march=native enables the AVX2 int8 kernel when the host has it; the scalar

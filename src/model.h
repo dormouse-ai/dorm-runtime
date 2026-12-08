@@ -13,6 +13,16 @@ constexpr uint32_t kMaxSeq = 4096;
 // shipped path; the default kernel accumulates int8 products in int32.
 extern bool g_exact;
 
+// Kernel selection.  true (default): read the packed 2-bit codes and decode
+// inside the row loop.  false: the v0.1.0 path that unpacks the codes to int8
+// at load and reads 4x the bytes.
+extern bool g_kernel_packed;
+
+// Worker threads for the row loop of each matvec.  The attention/KV walk stays
+// on the calling thread.
+void set_threads(int n);
+int thread_count();
+
 struct Config {
     uint32_t n_layers = 0;
     uint32_t d_model = 0;
@@ -30,7 +40,8 @@ struct Config {
 // One matrix.  kind 0 is fp32.  kind 1 is 2-bit ternary: `packed` holds four
 // codes per byte along the input axis, `scales` holds one fp32 scale per output
 // row.  `codes` is the load-time unpack to {0,1,2} = {code-1,code0,code+1} used
-// by the integer kernel; it is not a float dequantisation.
+// by the int8 kernel; it is only materialised when that kernel is selected
+// (or for --exact), not in the packed path.
 struct Tensor {
     std::string name;
     uint32_t kind = 0;
@@ -66,6 +77,9 @@ struct Model {
     uint64_t kv_bytes_per_token = 0;
     uint64_t ternary_params = 0;
     uint64_t resident_codes_bytes = 0;
+    uint64_t kernel_bytes_per_token = 0;   // measured in the row loops
+    uint64_t ternary_read_bytes = 0;       // measured, packed/int8 ternary reads
+    uint64_t head_read_bytes = 0;          // measured, fp32 head reads
     std::string dump_hidden;  // debug: append [d] floats after every layer
     uint32_t max_seq = 0;
 

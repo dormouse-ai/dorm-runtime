@@ -22,12 +22,17 @@ not a chat model)
   plus an unused id). 25.95M of the parameters are ternary.
 - **Weights are 2-bit codes.** Every block projection is exported as four
   codes per byte plus one fp32 scale per output row. The file is 8.20 MB.
-- **Integer matmul.** At load the 2-bit codes are unpacked to
-  `{0,1,2} = {code-1, 0, code+1}` bytes. A token's activations are quantised to
-  int8 with one scale per vector, and the dot product is `int8 x uint8 -> int32`
-  (`vpmaddubsw`/`vpmaddwd` on AVX2). The result is multiplied by the activation
-  scale and the row's weight scale once. No fp32 copy of a ternary weight exists
-  at any point.
+- **Packed 2-bit matmul.** The shipped file stores four codes per byte. The
+  loader relabels them in memory to `{1,2,0} = {weight + 1}`; the kernel reads
+  the packed bytes, extracts the four code planes with three 16-bit shifts and
+  four masks, and feeds them to `vpmaddubsw`/`vpmaddwd` (AVX2). It never
+  materialises an int8 copy of the weights: 6.60 MB of codes are read per token,
+  not 25.95 MB. Activations are quantised to int8 with one scale per vector; the
+  int32 dot is multiplied by the activation scale and the row's weight scale
+  once. No fp32 copy of a ternary weight exists at any point.
+- **The v0.1.0 int8 kernel is still there** behind `--kernel int8` for the byte
+  comparison: it unpacks the codes to `{0,1,2}` int8 bytes at load and reads
+  25.95 MB per token.
 - **Byte tokenizer.** The model reads raw UTF-8 bytes; there is no BPE table to
   ship or load. `-p` is fed byte by byte.
 - **KV cache.** Standard per-layer GQA cache, `6,144` bytes per token
@@ -36,35 +41,56 @@ not a chat model)
 
 ## Measured
 
-Host: Intel Xeon E5-2640 v4 @ 2.40 GHz, AVX2, one thread, g++ `-O3 -march=native`.
-The host was also running another training job during the benchmark, so the
-number below is the conservative one.
+Host: Intel Xeon E5-2640 v4 @ 2.40 GHz, AVX2, g++ `-O3 -funroll-loops -march=native`.
+The host is shared: another job was running during these runs,
+and the effective clock moved between 1.2 and 2.6 GHz. The numbers are medians
+of 5 runs of the same 128 greedy tokens, with the observed range in brackets.
 
 ```
 $ ./dorm -m model/demo26m.bin -p "The capital of France is" -n 128 --greedy --stats
 The capital of France is a strong and some of the construction of the construction of the construction of the construction of the construction of the st
-tokens=128 seconds=0.380 tok_s=337.0 ms_per_token=2.97
-weight_bytes=8196096 packed_ternary_bytes_per_token=6595584 resident_codes_bytes_per_token=25952256 kv_bytes_per_token=6144
+tokens=128 seconds=0.050 tok_s=2580.2 ms_per_token=0.39
+bytes_read_per_token=7409664 ternary_bytes_per_token=6595584 head_bytes_per_token=789504 kv_bytes_per_token=6144
+kernel=packed threads=8 weight_bytes=8196096 packed_ternary_bytes_per_token=6595584 resident_codes_bytes_per_token=0
 params_ternary=25952256 layers=3 d_model=768 vocab=257
 ```
 
-| | |
-|---|---:|
-| tokens/sec, 128 tokens, greedy | **337** median under co-tenant load (5 runs, 333-363) |
-| tokens/sec, same binary, idle host | **469** median (5 runs, 432-473) |
-| ms/token at 337 tok/s | 2.97 |
-| held-out BPB of the checkpoint (step 8999) | 1.74 |
-| model file | 8.20 MB |
-| packed ternary weights read per token | 6,595,584 B |
-| int8 code array read by the kernel per token | 25,952,256 B |
-| KV bytes per token | 6,144 B |
-| batch/prefill | none: the prompt is processed one token at a time |
+That run is one of the five (median 2,522; this one is 2,580).
 
-The last two byte rows are both true and mean different things: the shipped file
-stores 2 bits per weight (6.60 MB of codes), while this kernel keeps the unpacked
-int8 codes in RAM (25.95 MB) and reads those. A packed-bit kernel would read 4x
-less and is the obvious next optimisation; it was not faster on this CPU in the
-time available.
+| | single thread | 8 threads |
+|---|---:|---:|
+| tokens/sec, v0.1.0 int8 path | 390 (360-406) | not available (v0.1.0 is single-threaded) |
+| tokens/sec, int8 kernel in this binary | 435 (242-459) | 1,765 (949-1,780) |
+| tokens/sec, packed kernel | **946** (476-1,016) | **2,522** (1,081-2,551) |
+| bytes read per token, int8 kernel | 26,873,856 | 26,873,856 |
+| bytes read per token, packed kernel | 7,409,664 | 7,409,664 |
+| of which packed ternary codes + scales | 6,595,584 | 6,595,584 |
+| of which fp32 head | 789,504 | 789,504 |
+| of which embedding row + norm gains | 24,576 | 24,576 |
+| KV bytes per token | 6,144 | 6,144 |
+| held-out BPB of the checkpoint (step 8999) | 1.74 | 1.74 |
+| model file | 8.20 MB | 8.20 MB |
+| batch/prefill | none | none |
+
+The low end of each range is a co-tenant stall during that run, not a
+steady-state number: the five runs alternated between 2.5k and 1.1k tok/s at 8
+threads. The medians are the numbers to compare.
+
+The byte rows are the runtime counters printed by `--stats`, not file-size
+arithmetic: the matvec row loops add the bytes they load, and the embedding row
+and norm gains are added where they are read.
+`resident_codes_bytes_per_token=0` in the packed path confirms that the 25.95 MB
+int8 array is never materialised. `--kernel int8` keeps the v0.1.0 path alive
+for the comparison and reads 26.87 MB per token.
+
+The packed kernel is 2.2x the int8 kernel single-threaded and 1.4x at 8 threads.
+It is not the 4x that the traffic cut predicts because the decode is ALU-bound:
+seven p0 ops per 128 weights (three shifts, four `vpmaddubsw`, one `vpmaddwd`
+per eight chunks) against 4x fewer bytes. On an isolated matvec mix 8 threads
+gave 5.4x one thread (0.845 ms -> 0.155 ms per token); attention and the
+activation quantiser stay on the calling thread and cost about 0.19 ms per
+token. The 5,000 tok/s 8-thread and 1,300 tok/s single-thread targets are not
+reached on this machine state; the measured medians are 2,522 and 946.
 
 ### Correctness check against the training code
 
@@ -79,6 +105,13 @@ logit_diff mean=0.0487 max=0.2669
 With the validation-only fp32-activation path (`--exact`), the logits match
 PyTorch to `7.6e-6`; the remaining difference is the int8 activation quantiser.
 The top-1 byte agrees on every prompt tested.
+
+The packed kernel is integer-exact against the int8 kernel, and this release was
+checked the stronger way: 64 greedy tokens are byte-for-byte identical to the
+v0.1.0 binary on two prompts, at 1 and 8 threads, for both kernels, and from a
+scalar (no-AVX2) build. The PyTorch 8-prompt harness above was not rerun in this
+environment; the only numerical change since v0.1.0 is a reassociated attention
+dot and a Cephes exp, both around 1e-7 relative.
 
 ## The binary
 
@@ -105,7 +138,9 @@ CLI:
 --top-k N     top-k truncation (default 40, 0 = off)
 --seed N      RNG seed
 --stats       throughput and byte counts on stderr
---exact       fp32 activations, integer weights (validation only, ~10x slower)
+--exact       fp32 activations, integer weights (validation only, ~30x slower)
+--threads N   matvec worker threads (default 8; 1 = fixed to the calling thread)
+--kernel K    packed (default, 2-bit codes decoded in the row loop) or int8
 ```
 
 ## Format
@@ -126,8 +161,9 @@ per tensor:
 ```
 
 Ternary packing is the training repo's: `-1 -> 10`, `0 -> 00`, `+1 -> 01`,
-four codes per byte, low bits first. The runtime refuses a file whose shapes do
-not match its supported graph.
+four codes per byte, low bits first. The loader rewrites each code in memory to
+`weight + 1` so the row loop can use it directly; the file on disk is unchanged.
+A code 3, which the exporter never writes, is a load error rather than noise.
 
 `tools/export.py` converts a `dormouse_train` `ckpt.pt` to this format. It
 refuses configs the runtime cannot run (KDA, loops, MoE, factorised FFN,
@@ -160,11 +196,18 @@ checkpoint, not a converged model.
 - **Not a looped-depth runtime.** One pass over 3 blocks. No weight sharing
   across passes, no delta experts, no MoE, no tape/slots.
 - **Not a BPE runtime.** Byte-level only.
-- **Not faster than llama.cpp.** It is a 26M model on one CPU thread;
-  337-469 tok/s is the honest number for this kernel on this host.
+- **Not faster than llama.cpp.** It is a 26M model; 946 tok/s on one thread and
+  2,522 on eight is the honest number for this kernel on this host.
 - **Not a chat model.** It continues bytes. It was trained on 4.6M bytes and
   will loop and hallucinate; held-out BPB is 1.74. The demo shows the engine,
   not model quality.
+- **8 threads by default, and they do not fix the serial part.** The matvec row
+  loop splits over output rows (`--threads N`; the calling thread takes one
+  slice, 7 workers take the rest, all pinned to the process's allowed CPUs).
+  The KV cache, attention and quantiser stay on the calling thread. Those serial
+  stages cost about 0.19 ms/token, which is why 8 threads are not 8x one thread.
+  Bytes read per token, measured: 7,409,664 packed (6,595,584 of ternary codes
+  and scales) versus 26,873,856 with `--kernel int8`.
 - **Not portable SIMD.** The release binary was built on an AVX2 host; the
   scalar fallback builds and runs anywhere, slower. `make` builds for the
   machine it runs on.
