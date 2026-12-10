@@ -15,30 +15,50 @@ transformer. One binary, no Python at runtime.
   heads, the dot and softmax are AVX2, silu uses a Cephes exp, and the int8
   quantiser runs once per activation vector instead of once per matmul.
 
-Measured on a shared Intel Xeon E5-2640 v4 host (effective clock moved between
-1.2 and 2.6 GHz), 128 greedy tokens, median of 5 runs:
+Measured on a shared Intel Xeon E5-2640 v4 (10 cores, 20 hardware threads;
+load average 2.8-3.1 on 20 CPUs during the runs), 128 greedy tokens, median of
+15 runs, observed range in brackets:
 
 | | single thread | 8 threads |
 |---|---:|---:|
-| v0.1.0 int8 path | 390 tok/s | not available (single-threaded) |
-| int8 kernel in this binary | 435 tok/s | 1,765 tok/s |
-| packed kernel | 946 tok/s | 2,522 tok/s |
+| v0.1.0 int8 path | 401 tok/s (343-431) | not available (single-threaded) |
+| int8 kernel in this binary | 459 tok/s (387-508) | 1,794 tok/s (1,539-1,968) |
+| **packed kernel, `--threads 8` (headline)** | 935 tok/s (827-1,092) | **2,511 tok/s** (2,288-2,726) |
 | bytes read per token | 7,409,664 | 7,409,664 |
 
-The 8-thread and single-thread targets were not reached on this machine state
-(see README): the row loop has about seven p0 ops per 128 weights, and the
-serial attention + quantiser cost ~0.19 ms/token. The packed kernel is kept
-because it is faster than int8 at both thread counts.
+The headline number is the default `--kernel packed` at `--threads 8`; at one
+thread the same mode is 935 tok/s. The host is shared, so quote the medians,
+not the best run.
+
+Honest limits:
+
+- **The packed kernel is ALU-bound.** It spends seven p0 ops per 128 weights
+  (three shifts, four `vpmaddubsw`, one `vpmaddwd` per eight chunks) against 4x
+  fewer bytes, so the traffic cut buys 2.0x single-threaded, not 4x.
+- **The serial stages cap 8 threads.** Attention and the activation quantiser
+  stay on the calling thread and cost about 0.19 ms/token, which is why 8
+  threads give 2.7x one thread, not 8x. The 5,000 tok/s 8-thread and 1,300
+  tok/s single-thread targets are not reached on this machine state.
+- **`--exact` is the only Python-identical mode.** Over a 64-token greedy
+  decode only `--exact` matches the fp32 PyTorch model (64/64). The default
+  packed path matched 29/64 on one earlier prompt set: the int8 activation
+  quantiser drifts after the first few tokens. Next-byte top-1 on the eight
+  `tools/validate.py` prompts was 8/8, which is not long generation.
 
 Correctness: 64 greedy tokens are byte-for-byte identical to v0.1.0 on two
-prompts, at 1 and 8 threads, for both kernels, and from a scalar no-AVX2 build.
-File format unchanged (version 1). The loader relabels codes in memory and now
-rejects the never-exported code 3.
+prompts, at 1 and 8 threads, for both kernels, and from a scalar no-AVX2 build
+(re-run on the release host while preparing this release). File format
+unchanged (version 1). The loader relabels codes in memory and now rejects the
+never-exported code 3.
 
-Assets:
+Assets (SHA-256, also in `SHA256SUMS`):
+
 - `dorm` - Linux x86-64 binary, built with g++ -O3 -funroll-loops -march=native
-  on an AVX2 host
-- `demo26m.bin` - 8.20 MB model: 3 GQA layers, d=768, SwiGLU 3072, byte vocab
+  on an AVX2 host; sha256
+  `624aeeec298af2763c49ba3489ec7cff473e59179c58a0a05fdf3b0322014086`
+- `demo26m.bin` - 8.20 MB model: 3 GQA layers, d=768, SwiGLU 3072, byte vocab;
+  byte-identical to the v0.1.0 asset, sha256
+  `6955c161770b4ad7af5d8fdd2f7c481e7563236db92d603ec5c249ae50d776f4`
 
 Run:
 

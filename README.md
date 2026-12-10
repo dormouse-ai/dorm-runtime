@@ -15,6 +15,15 @@ The capital of France issue. In individualist analysis and astronomers definitio
 (verbatim output of the command above; the model is trained on 4.6M bytes and is
 not a chat model)
 
+Or download the release binary and the model (Linux x86-64, AVX2 host):
+
+```
+curl -fsSL -o dorm https://github.com/dormouse-ai/dorm-runtime/releases/download/v0.1.1/dorm -o demo26m.bin https://github.com/dormouse-ai/dorm-runtime/releases/download/v0.1.1/demo26m.bin && chmod +x dorm && ./dorm -m demo26m.bin -p "The capital of France is" -n 64
+```
+
+`SHA256SUMS` is attached to the release. The model file is the same
+`demo26m.bin` as v0.1.0, so only the binary changed.
+
 ## What it is
 
 - **26.35M-parameter byte-level transformer**: 3 layers, d_model=768, 12 query /
@@ -41,27 +50,28 @@ not a chat model)
 
 ## Measured
 
-Host: Intel Xeon E5-2640 v4 @ 2.40 GHz, AVX2, g++ `-O3 -funroll-loops -march=native`.
-The host is shared: another job was running during these runs,
-and the effective clock moved between 1.2 and 2.6 GHz. The numbers are medians
-of 5 runs of the same 128 greedy tokens, with the observed range in brackets.
+Host: Intel Xeon E5-2640 v4 @ 2.40 GHz (10 cores, 20 hardware threads), AVX2,
+g++ `-O3 -funroll-loops -march=native`. The host is shared: a training job and a
+browser were running during these runs, load average 2.8-3.1 on 20 CPUs. The
+numbers are medians of 15 runs of the same 128 greedy tokens, with the observed
+range in brackets.
 
 ```
 $ ./dorm -m model/demo26m.bin -p "The capital of France is" -n 128 --greedy --stats
 The capital of France is a strong and some of the construction of the construction of the construction of the construction of the construction of the st
-tokens=128 seconds=0.050 tok_s=2580.2 ms_per_token=0.39
+tokens=128 seconds=0.054 tok_s=2380.3 ms_per_token=0.42
 bytes_read_per_token=7409664 ternary_bytes_per_token=6595584 head_bytes_per_token=789504 kv_bytes_per_token=6144
 kernel=packed threads=8 weight_bytes=8196096 packed_ternary_bytes_per_token=6595584 resident_codes_bytes_per_token=0
 params_ternary=25952256 layers=3 d_model=768 vocab=257
 ```
 
-That run is one of the five (median 2,522; this one is 2,580).
+That run is one of the fifteen (median 2,511; this one is 2,380).
 
 | | single thread | 8 threads |
 |---|---:|---:|
-| tokens/sec, v0.1.0 int8 path | 390 (360-406) | not available (v0.1.0 is single-threaded) |
-| tokens/sec, int8 kernel in this binary | 435 (242-459) | 1,765 (949-1,780) |
-| tokens/sec, packed kernel | **946** (476-1,016) | **2,522** (1,081-2,551) |
+| tokens/sec, v0.1.0 int8 path | 401 (343-431) | not available (v0.1.0 is single-threaded) |
+| tokens/sec, int8 kernel in this binary | 459 (387-508) | 1,794 (1,539-1,968) |
+| tokens/sec, packed kernel | **935** (827-1,092) | **2,511** (2,288-2,726) |
 | bytes read per token, int8 kernel | 26,873,856 | 26,873,856 |
 | bytes read per token, packed kernel | 7,409,664 | 7,409,664 |
 | of which packed ternary codes + scales | 6,595,584 | 6,595,584 |
@@ -83,14 +93,14 @@ and norm gains are added where they are read.
 int8 array is never materialised. `--kernel int8` keeps the v0.1.0 path alive
 for the comparison and reads 26.87 MB per token.
 
-The packed kernel is 2.2x the int8 kernel single-threaded and 1.4x at 8 threads.
+The packed kernel is 2.0x the int8 kernel single-threaded and 1.4x at 8 threads.
 It is not the 4x that the traffic cut predicts because the decode is ALU-bound:
 seven p0 ops per 128 weights (three shifts, four `vpmaddubsw`, one `vpmaddwd`
 per eight chunks) against 4x fewer bytes. On an isolated matvec mix 8 threads
 gave 5.4x one thread (0.845 ms -> 0.155 ms per token); attention and the
 activation quantiser stay on the calling thread and cost about 0.19 ms per
 token. The 5,000 tok/s 8-thread and 1,300 tok/s single-thread targets are not
-reached on this machine state; the measured medians are 2,522 and 946.
+reached on this machine state; the measured medians are 2,511 and 935.
 
 ### Correctness check against the training code
 
@@ -104,7 +114,16 @@ logit_diff mean=0.0487 max=0.2669
 
 With the validation-only fp32-activation path (`--exact`), the logits match
 PyTorch to `7.6e-6`; the remaining difference is the int8 activation quantiser.
-The top-1 byte agrees on every prompt tested.
+The top-1 byte agrees on every prompt tested. This harness ran on the 17k-step
+validation checkpoint; the 9k-step checkpoint in the shipped file is not retained,
+so the check does not rerun against the binary's own Python weights.
+
+**Limit: the default path is not bit-identical to Python.** On the same exported
+checkpoint, 64 greedy tokens from the default packed kernel diverge from the fp32
+PyTorch model at token 29 (29/64 prefix); only `--exact` matches 64/64. The 8/8
+above is next-token top-1 on eight prompts, not long generation. The 64/64
+checks below are runtime against runtime (packed vs int8, 1 vs 8 threads), not
+against Python.
 
 The packed kernel is integer-exact against the int8 kernel, and this release was
 checked the stronger way: 64 greedy tokens are byte-for-byte identical to the
@@ -196,8 +215,8 @@ checkpoint, not a converged model.
 - **Not a looped-depth runtime.** One pass over 3 blocks. No weight sharing
   across passes, no delta experts, no MoE, no tape/slots.
 - **Not a BPE runtime.** Byte-level only.
-- **Not faster than llama.cpp.** It is a 26M model; 946 tok/s on one thread and
-  2,522 on eight is the honest number for this kernel on this host.
+- **Not faster than llama.cpp.** It is a 26M model; 935 tok/s on one thread and
+  2,511 on eight is the honest number for this kernel on this host.
 - **Not a chat model.** It continues bytes. It was trained on 4.6M bytes and
   will loop and hallucinate; held-out BPB is 1.74. The demo shows the engine,
   not model quality.
@@ -208,6 +227,9 @@ checkpoint, not a converged model.
   stages cost about 0.19 ms/token, which is why 8 threads are not 8x one thread.
   Bytes read per token, measured: 7,409,664 packed (6,595,584 of ternary codes
   and scales) versus 26,873,856 with `--kernel int8`.
+- **Not bit-identical to Python by default.** The int8 activation quantiser
+drifts after the first few tokens; `--exact` is the only path that matches the
+fp32 PyTorch model over a 64-token greedy decode.
 - **Not portable SIMD.** The release binary was built on an AVX2 host; the
   scalar fallback builds and runs anywhere, slower. `make` builds for the
   machine it runs on.
